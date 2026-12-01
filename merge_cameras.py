@@ -8,15 +8,15 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-OVERPASS_URLS = [
-    "https://overpass-api.de",
-    "https://kumi.systems",
+OVERPASS_HOSTS = [
+    "overpass-api.de",
+    "overpass.private.coffee",
 ]
 
 OVERPASS_QUERY = """
-[out:json][timeout:180];
+[out:json][timeout:180][maxsize:536870912];
 area["ISO3166-1"="US"][admin_level=2]->.searchArea;
-node["man_made"="surveillance"]["surveillance:type"="ALPR"](area.searchArea);
+node["man_made"="surveillance"]["surveillance:type"~"^alpr$",i](area.searchArea);
 out body;
 """.strip()
 
@@ -26,7 +26,6 @@ LOCAL_BASE_CANDIDATES = [
     "V143ExCam.json",
     "base_cameras.json",
 ]
-BASE_EXCAM_URL = ""
 
 OUTPUT_EXCAM = "combined_cameras.excam"
 POINTER_FILE = "update.json"
@@ -63,7 +62,8 @@ def fetch_alpr_from_overpass():
     encoded = urllib.parse.urlencode({"data": OVERPASS_QUERY}).encode("utf-8")
     last_err = None
     data = None
-    for endpoint in OVERPASS_URLS:
+    for host in OVERPASS_HOSTS:
+        endpoint = "https://" + host + "/api/interpreter"
         try:
             print(f"Querying {endpoint} for US ALPR cameras...")
             req = urllib.request.Request(
