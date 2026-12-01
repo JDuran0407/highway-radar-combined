@@ -8,17 +8,27 @@ import urllib.parse
 import urllib.request
 import zipfile
 
+LUDENS_URL = (
+    "https://github.com/"
+    + "ludensdriver/"
+    + "ALPR-Atlas/"
+    + "releases/latest/download/"
+    + "US.excam"
+)
+
 OVERPASS_HOSTS = [
     "overpass-api.de",
     "overpass.private.coffee",
 ]
 
-OVERPASS_QUERY = """
-[out:json][timeout:180][maxsize:536870912];
-area["ISO3166-1"="US"][admin_level=2]->.searchArea;
-node["man_made"="surveillance"]["surveillance:type"~"^alpr$",i](area.searchArea);
-out body;
-""".strip()
+US_REGIONS = [
+    ("West Coast", 24.0, -125.0, 50.0, -114.0),
+    ("Mountain", 24.0, -114.0, 50.0, -102.0),
+    ("Plains", 24.0, -102.0, 50.0, -90.0),
+    ("Midwest/South", 24.0, -90.0, 50.0, -80.0),
+    ("Northeast/East", 24.0, -80.0, 50.0, -66.0),
+    ("AK/HI", 18.0, -170.0, 72.0, -129.0),
+]
 
 LOCAL_BASE_CANDIDATES = [
     "base_cameras.excam",
@@ -39,71 +49,6 @@ COMPASS_MAP = {
 }
 
 
-def parse_directions(raw_dir):
-    if not raw_dir:
-        return None
-    dirs = []
-    for part in str(raw_dir).replace(",", ";").split(";"):
-        token = part.strip().upper()
-        if not token:
-            continue
-        if token in COMPASS_MAP:
-            dirs.append(COMPASS_MAP[token])
-        else:
-            try:
-                val = int(round(float(token))) % 360
-                dirs.append(val)
-            except ValueError:
-                pass
-    return sorted(set(dirs)) if dirs else None
-
-
-def fetch_alpr_from_overpass():
-    encoded = urllib.parse.urlencode({"data": OVERPASS_QUERY}).encode("utf-8")
-    last_err = None
-    data = None
-    for host in OVERPASS_HOSTS:
-        endpoint = "https://" + host + "/api/interpreter"
-        try:
-            print(f"Querying {endpoint} for US ALPR cameras...")
-            req = urllib.request.Request(
-                endpoint,
-                data=encoded,
-                headers={"User-Agent": "HighwayRadar-ExCam-Builder/1.0"},
-            )
-            with urllib.request.urlopen(req, timeout=200) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            break
-        except Exception as e:
-            print(f"Endpoint failed ({e}), trying backup...")
-            last_err = e
-
-    if data is None:
-        raise RuntimeError(f"All Overpass endpoints failed: {last_err}")
-
-    lines = []
-    for el in data.get("elements", []):
-        if el.get("type") != "node":
-            continue
-        lat = el.get("lat")
-        lon = el.get("lon")
-        if lat is None or lon is None:
-            continue
-        tags = el.get("tags", {})
-        entry = {
-            "lat": round(float(lat), 6),
-            "lon": round(float(lon), 6),
-            "flg": 8192,
-        }
-        dirs = parse_directions(tags.get("direction") or tags.get("camera:direction"))
-        if dirs:
-            entry["dir"] = dirs
-        brand = tags.get("manufacturer") or tags.get("operator") or tags.get("brand")
-        entry["str"] = f"{brand} ALPR" if brand else "ALPR"
-        lines.append(json.dumps(entry, separators=(",", ":")))
-    return lines
-
-
 def decode_bytes_auto(data):
     if data.startswith(b"\xfd7zXZ\x00") or data.startswith(b"\x5d\x00\x00"):
         return lzma.decompress(data).decode("utf-8")
@@ -120,6 +65,8 @@ def decode_bytes_auto(data):
 def parse_excam_text(raw_text):
     lines = []
     stripped = raw_text.lstrip("\ufeff \t\r\n")
+    if stripped.startswith("<"):
+        raise ValueError("Received HTML instead of JSON data.")
     if stripped.startswith("["):
         for obj in json.loads(stripped):
             if isinstance(obj, dict) and "_meta" not in obj:
@@ -132,6 +79,78 @@ def parse_excam_text(raw_text):
             obj = json.loads(line)
             if isinstance(obj, dict) and "_meta" not in obj:
                 lines.append(json.dumps(obj, separators=(",", ":")))
+    return lines
+
+
+def parse_directions(raw_dir):
+    if not raw_dir:
+        return None
+    dirs = []
+    for part in str(raw_dir).replace(",", ";").split(";"):
+        token = part.strip().upper()
+        if not token:
+            continue
+        if token in COMPASS_MAP:
+            dirs.append(COMPASS_MAP[token])
+        else:
+            try:
+                dirs.append(int(round(float(token))) % 360)
+            except ValueError:
+                pass
+    return sorted(set(dirs)) if dirs else None
+
+
+def fetch_alpr_fast():
+    try:
+        print(f"Downloading pre-built ALPR database from {LUDENS_URL}...")
+        req = urllib.request.Request(LUDENS_URL, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            raw_text = decode_bytes_auto(resp.read())
+        entries = parse_excam_text(raw_text)
+        if len(entries) > 1000:
+            return entries
+    except Exception as e:
+        print(f"Pre-built download skipped ({e}); falling back to regional Overpass...")
+
+    seen_ids = set()
+    lines = []
+    for name, s, w, n, e in US_REGIONS:
+        query = f'[out:json][timeout:60];node["surveillance:type"="ALPR"]({s},{w},{n},{e});out body;'
+        encoded = urllib.parse.urlencode({"data": query}).encode("utf-8")
+        region_data = None
+        for host in OVERPASS_HOSTS:
+            endpoint = "https://" + host + "/api/interpreter"
+            try:
+                print(f"Querying {name} via {host}...")
+                req = urllib.request.Request(
+                    endpoint,
+                    data=encoded,
+                    headers={"User-Agent": "HighwayRadar-ExCam-Builder/1.0"},
+                )
+                with urllib.request.urlopen(req, timeout=70) as resp:
+                    region_data = json.loads(resp.read().decode("utf-8"))
+                break
+            except Exception as err:
+                print(f"  {host} failed ({err}), trying next...")
+        if not region_data:
+            raise RuntimeError(f"Failed to fetch region: {name}")
+
+        for el in region_data.get("elements", []):
+            nid = el.get("id")
+            if nid in seen_ids or el.get("type") != "node":
+                continue
+            seen_ids.add(nid)
+            lat, lon = el.get("lat"), el.get("lon")
+            if lat is None or lon is None:
+                continue
+            tags = el.get("tags", {})
+            entry = {"lat": round(float(lat), 6), "lon": round(float(lon), 6), "flg": 8192}
+            dirs = parse_directions(tags.get("direction") or tags.get("camera:direction"))
+            if dirs:
+                entry["dir"] = dirs
+            brand = tags.get("manufacturer") or tags.get("operator") or tags.get("brand")
+            entry["str"] = f"{brand} ALPR" if brand else "ALPR"
+            lines.append(json.dumps(entry, separators=(",", ":")))
     return lines
 
 
@@ -153,8 +172,8 @@ def main():
     today_str = datetime.date.today().isoformat()
     revision = get_next_revision()
 
-    alpr_entries = fetch_alpr_from_overpass()
-    print(f"Loaded {len(alpr_entries)} live US ALPR cameras.")
+    alpr_entries = fetch_alpr_fast()
+    print(f"Loaded {len(alpr_entries)} US ALPR cameras.")
 
     base_entries = []
     local_file = next((f for f in LOCAL_BASE_CANDIDATES if os.path.exists(f)), None)
