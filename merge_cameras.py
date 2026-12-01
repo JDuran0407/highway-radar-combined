@@ -8,13 +8,17 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-LUDENS_URL = (
-    "https://github.com"
-    + "ludensdriver/"
-    + "ALPR-Atlas/"
-    + "releases/latest/download/"
-    + "US.excam"
-)
+LUDENS_URL = "/".join([
+    "https:/",
+    "github.com",
+    "ludensdriver",
+    "ALPR-Atlas",
+    "releases",
+    "latest",
+    "download",
+    "US.excam",
+])
+
 
 OVERPASS_HOSTS = [
     "overpass-api.de",
