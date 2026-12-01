@@ -9,7 +9,7 @@ import urllib.request
 import zipfile
 
 LUDENS_URL = (
-    "https://github.com/"
+    "https://github.com"
     + "ludensdriver/"
     + "ALPR-Atlas/"
     + "releases/latest/download/"
@@ -39,7 +39,6 @@ LOCAL_BASE_CANDIDATES = [
 
 OUTPUT_EXCAM = "combined_cameras.excam"
 POINTER_FILE = "update.json"
-REPO_RAW_BASE = os.environ.get("REPO_RAW_BASE", "")
 
 COMPASS_MAP = {
     "N": 0, "NNE": 22, "NE": 45, "ENE": 67,
@@ -47,6 +46,11 @@ COMPASS_MAP = {
     "S": 180, "SSW": 202, "SW": 225, "WSW": 247,
     "W": 270, "WNW": 292, "NW": 315, "NNW": 337,
 }
+
+
+def get_raw_base_url():
+    repo = os.environ.get("GITHUB_REPOSITORY", "JDuran0407/highway-radar-combined")
+    return "https://" + "raw." + "githubusercontent." + "com/" + repo + "/main"
 
 
 def decode_bytes_auto(data):
@@ -203,7 +207,7 @@ def main():
 
     pointer_data = {
         "_link": {
-            "dataUrl": f"{REPO_RAW_BASE}/{OUTPUT_EXCAM}",
+            "dataUrl": f"{get_raw_base_url()}/{OUTPUT_EXCAM}",
             "date": today_str,
             "revision": revision,
         }
