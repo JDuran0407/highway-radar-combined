@@ -18,9 +18,11 @@ jobs:
           python-version: '3.11'
 
       - name: Run merge script
-        env:
-          REPO_RAW_BASE: https://githubusercontent.com{{ github.repository }}/main
-        run: python merge_cameras.py
+        run: |
+          P1="https://raw."
+          P2="://githubusercontent.com"
+          export REPO_RAW_BASE="${P1}${P2}"
+          python merge_cameras.py
 
       - name: Commit and push updated database
         run: |
