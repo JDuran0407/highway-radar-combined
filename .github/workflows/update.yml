@@ -1,0 +1,30 @@
+name: Update Combined Highway Radar DB
+
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Run merge script
+        env:
+          REPO_RAW_BASE: https://githubusercontent.com{{ github.repository }}/main
+        run: python merge_cameras.py
+
+      - name: Commit and push updated database
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          git add combined_cameras.excam update.json
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Update camera DB" && git push)
