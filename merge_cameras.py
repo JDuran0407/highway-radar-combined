@@ -4,11 +4,22 @@ import io
 import json
 import lzma
 import os
+import urllib.parse
 import urllib.request
 import zipfile
 
-ALPR_URL = "https://github.com"
-ALPR_API_URL = "https://github.com"
+OVERPASS_URLS = [
+    "https://overpass-api.de",
+    "https://kumi.systems",
+]
+
+OVERPASS_QUERY = """
+[out:json][timeout:180];
+area["ISO3166-1"="US"][admin_level=2]->.searchArea;
+node["man_made"="surveillance"]["surveillance:type"="ALPR"](area.searchArea);
+out body;
+""".strip()
+
 LOCAL_BASE_CANDIDATES = [
     "base_cameras.excam",
     "V143ExCam.excam",
@@ -20,6 +31,77 @@ BASE_EXCAM_URL = ""
 OUTPUT_EXCAM = "combined_cameras.excam"
 POINTER_FILE = "update.json"
 REPO_RAW_BASE = os.environ.get("REPO_RAW_BASE", "")
+
+COMPASS_MAP = {
+    "N": 0, "NNE": 22, "NE": 45, "ENE": 67,
+    "E": 90, "ESE": 112, "SE": 135, "SSE": 157,
+    "S": 180, "SSW": 202, "SW": 225, "WSW": 247,
+    "W": 270, "WNW": 292, "NW": 315, "NNW": 337,
+}
+
+
+def parse_directions(raw_dir):
+    if not raw_dir:
+        return None
+    dirs = []
+    for part in str(raw_dir).replace(",", ";").split(";"):
+        token = part.strip().upper()
+        if not token:
+            continue
+        if token in COMPASS_MAP:
+            dirs.append(COMPASS_MAP[token])
+        else:
+            try:
+                val = int(round(float(token))) % 360
+                dirs.append(val)
+            except ValueError:
+                pass
+    return sorted(set(dirs)) if dirs else None
+
+
+def fetch_alpr_from_overpass():
+    encoded = urllib.parse.urlencode({"data": OVERPASS_QUERY}).encode("utf-8")
+    last_err = None
+    data = None
+    for endpoint in OVERPASS_URLS:
+        try:
+            print(f"Querying {endpoint} for US ALPR cameras...")
+            req = urllib.request.Request(
+                endpoint,
+                data=encoded,
+                headers={"User-Agent": "HighwayRadar-ExCam-Builder/1.0"},
+            )
+            with urllib.request.urlopen(req, timeout=200) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            break
+        except Exception as e:
+            print(f"Endpoint failed ({e}), trying backup...")
+            last_err = e
+
+    if data is None:
+        raise RuntimeError(f"All Overpass endpoints failed: {last_err}")
+
+    lines = []
+    for el in data.get("elements", []):
+        if el.get("type") != "node":
+            continue
+        lat = el.get("lat")
+        lon = el.get("lon")
+        if lat is None or lon is None:
+            continue
+        tags = el.get("tags", {})
+        entry = {
+            "lat": round(float(lat), 6),
+            "lon": round(float(lon), 6),
+            "flg": 8192,
+        }
+        dirs = parse_directions(tags.get("direction") or tags.get("camera:direction"))
+        if dirs:
+            entry["dir"] = dirs
+        brand = tags.get("manufacturer") or tags.get("operator") or tags.get("brand")
+        entry["str"] = f"{brand} ALPR" if brand else "ALPR"
+        lines.append(json.dumps(entry, separators=(",", ":")))
+    return lines
 
 
 def decode_bytes_auto(data):
@@ -38,8 +120,6 @@ def decode_bytes_auto(data):
 def parse_excam_text(raw_text):
     lines = []
     stripped = raw_text.lstrip("\ufeff \t\r\n")
-    if stripped.startswith("<"):
-        raise ValueError("Downloaded HTML instead of camera data.")
     if stripped.startswith("["):
         for obj in json.loads(stripped):
             if isinstance(obj, dict) and "_meta" not in obj:
@@ -53,34 +133,6 @@ def parse_excam_text(raw_text):
             if isinstance(obj, dict) and "_meta" not in obj:
                 lines.append(json.dumps(obj, separators=(",", ":")))
     return lines
-
-
-def fetch_url_bytes(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req) as resp:
-        return resp.read()
-
-
-def read_alpr_entries():
-    try:
-        raw_text = decode_bytes_auto(fetch_url_bytes(ALPR_URL))
-        return parse_excam_text(raw_text)
-    except Exception as first_err:
-        print(f"Direct ALPR URL fallback triggered ({first_err}); checking GitHub releases API...")
-        api_data = json.loads(fetch_url_bytes(ALPR_API_URL).decode("utf-8"))
-        for asset in api_data.get("assets", []):
-            name = asset.get("name", "")
-            if name.endswith((".excam", ".geojson", ".json")):
-                dl_url = asset["browser_download_url"]
-                print(f"Found release asset: {name}")
-                raw_text = decode_bytes_auto(fetch_url_bytes(dl_url))
-                return parse_excam_text(raw_text)
-        raise RuntimeError("Could not find a valid ALPR asset in latest release.")
-
-
-def read_excam_from_url(url):
-    raw_text = decode_bytes_auto(fetch_url_bytes(url))
-    return parse_excam_text(raw_text)
 
 
 def read_excam_from_file(filepath):
@@ -101,20 +153,14 @@ def main():
     today_str = datetime.date.today().isoformat()
     revision = get_next_revision()
 
-    print("Downloading ALPR database...")
-    alpr_entries = read_alpr_entries()
-    print(f"Loaded {len(alpr_entries)} ALPR cameras.")
+    alpr_entries = fetch_alpr_from_overpass()
+    print(f"Loaded {len(alpr_entries)} live US ALPR cameras.")
 
     base_entries = []
     local_file = next((f for f in LOCAL_BASE_CANDIDATES if os.path.exists(f)), None)
     if local_file:
         print(f"Loading local base file ({local_file})...")
         base_entries = read_excam_from_file(local_file)
-    elif BASE_EXCAM_URL:
-        print("Downloading base Speed/Red Light database...")
-        base_entries = read_excam_from_url(BASE_EXCAM_URL)
-    else:
-        print("No base file or URL provided; building ALPR-only database.")
 
     print(f"Loaded {len(base_entries)} Speed/Red Light cameras.")
 
