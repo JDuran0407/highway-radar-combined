@@ -1,5 +1,6 @@
 import datetime
 import gzip
+import hashlib
 import io
 import json
 import lzma
@@ -18,7 +19,6 @@ LUDENS_URL = "/".join([
     "download",
     "US.excam",
 ])
-
 
 OVERPASS_HOSTS = [
     "overpass-api.de",
@@ -168,6 +168,14 @@ def read_excam_from_file(filepath):
     return parse_excam_text(raw_text)
 
 
+def compute_camera_hash(camera_lines):
+    digest = hashlib.sha256()
+    for line in camera_lines:
+        digest.update(line.encode("utf-8"))
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
 def get_next_revision():
     if os.path.exists(POINTER_FILE):
         with open(POINTER_FILE, "r", encoding="utf-8") as f:
@@ -177,9 +185,6 @@ def get_next_revision():
 
 
 def main():
-    today_str = datetime.date.today().isoformat()
-    revision = get_next_revision()
-
     alpr_entries = fetch_alpr_fast()
     print(f"Loaded {len(alpr_entries)} US ALPR cameras.")
 
@@ -190,6 +195,21 @@ def main():
         base_entries = read_excam_from_file(local_file)
 
     print(f"Loaded {len(base_entries)} Speed/Red Light cameras.")
+
+    camera_lines = base_entries + alpr_entries
+    new_hash = compute_camera_hash(camera_lines)
+
+    if os.path.exists(OUTPUT_EXCAM) and os.path.exists(POINTER_FILE):
+        try:
+            existing_lines = read_excam_from_file(OUTPUT_EXCAM)
+            if compute_camera_hash(existing_lines) == new_hash:
+                print("No camera changes detected; skipping rebuild and revision bump.")
+                return
+        except Exception as err:
+            print(f"Could not read existing archive ({err}); proceeding with rebuild.")
+
+    today_str = datetime.date.today().isoformat()
+    revision = get_next_revision()
 
     meta_line = json.dumps(
         {
@@ -202,10 +222,10 @@ def main():
         separators=(",", ":"),
     )
 
-    all_lines = [meta_line] + base_entries + alpr_entries
+    all_lines = [meta_line] + camera_lines
     payload = ("\n".join(all_lines) + "\n").encode("utf-8")
 
-    print(f"Compressing {len(base_entries) + len(alpr_entries)} total cameras...")
+    print(f"Compressing {len(camera_lines)} total cameras...")
     with lzma.open(OUTPUT_EXCAM, "wb", preset=9) as f:
         f.write(payload)
 
