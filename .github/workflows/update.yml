@@ -8,6 +8,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -18,11 +20,7 @@ jobs:
           python-version: '3.11'
 
       - name: Run merge script
-        run: |
-          P1="https://raw."
-          P2="://githubusercontent.com"
-          export REPO_RAW_BASE="${P1}${P2}"
-          python merge_cameras.py
+        run: python merge_cameras.py
 
       - name: Commit and push updated database
         run: |
