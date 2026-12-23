@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import lzma
+import math
 import os
 import urllib.parse
 import urllib.request
@@ -70,15 +71,15 @@ def decode_bytes_auto(data):
     return data.decode("utf-8", errors="replace")
 
 
-def parse_excam_text(raw_text):
-    lines = []
+def parse_excam_objects(raw_text):
+    objects = []
     stripped = raw_text.lstrip("\ufeff \t\r\n")
     if stripped.startswith("<"):
         raise ValueError("Received HTML instead of JSON data.")
     if stripped.startswith("["):
         for obj in json.loads(stripped):
             if isinstance(obj, dict) and "_meta" not in obj:
-                lines.append(json.dumps(obj, separators=(",", ":")))
+                objects.append(obj)
     else:
         for line in stripped.splitlines():
             line = line.strip()
@@ -86,8 +87,8 @@ def parse_excam_text(raw_text):
                 continue
             obj = json.loads(line)
             if isinstance(obj, dict) and "_meta" not in obj:
-                lines.append(json.dumps(obj, separators=(",", ":")))
-    return lines
+                objects.append(obj)
+    return objects
 
 
 def parse_directions(raw_dir):
@@ -114,14 +115,14 @@ def fetch_alpr_fast():
         req = urllib.request.Request(LUDENS_URL, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=45) as resp:
             raw_text = decode_bytes_auto(resp.read())
-        entries = parse_excam_text(raw_text)
+        entries = parse_excam_objects(raw_text)
         if len(entries) > 1000:
             return entries
     except Exception as e:
         print(f"Pre-built download skipped ({e}); falling back to regional Overpass...")
 
     seen_ids = set()
-    lines = []
+    entries = []
     for name, s, w, n, e in US_REGIONS:
         query = f'[out:json][timeout:60];node["surveillance:type"="ALPR"]({s},{w},{n},{e});out body;'
         encoded = urllib.parse.urlencode({"data": query}).encode("utf-8")
@@ -158,14 +159,109 @@ def fetch_alpr_fast():
                 entry["dir"] = dirs
             brand = tags.get("manufacturer") or tags.get("operator") or tags.get("brand")
             entry["str"] = f"{brand} ALPR" if brand else "ALPR"
-            lines.append(json.dumps(entry, separators=(",", ":")))
-    return lines
+            entries.append(entry)
+    return entries
 
 
 def read_excam_from_file(filepath):
     with open(filepath, "rb") as f:
         raw_text = decode_bytes_auto(f.read())
-    return parse_excam_text(raw_text)
+    return parse_excam_objects(raw_text)
+def is_valid_coord(obj):
+    try:
+        lat = float(obj.get("lat"))
+        lon = float(obj.get("lon"))
+    except (TypeError, ValueError):
+        return False
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+        return False
+    if abs(lat) < 0.001 and abs(lon) < 0.001:
+        return False
+    return True
+
+
+def approx_meters(lat1, lon1, lat2, lon2):
+    lat_m = (lat1 - lat2) * 111320.0
+    lon_m = (lon1 - lon2) * 111320.0 * math.cos(math.radians((lat1 + lat2) * 0.5))
+    return math.hypot(lat_m, lon_m)
+
+
+def directions_overlap(dir1, dir2, tolerance=25):
+    if not dir1 or not dir2:
+        return True
+    for d1 in dir1:
+        for d2 in dir2:
+            diff = abs((int(d1) - int(d2) + 180) % 360 - 180)
+            if diff <= tolerance:
+                return True
+    return False
+
+
+def deduplicate_cameras(base_objs, alpr_objs, cross_radius_m=20.0, self_radius_m=15.0):
+    cell_deg = 0.0005
+    base_grid = {}
+    clean_base = []
+
+    for obj in base_objs:
+        if not is_valid_coord(obj):
+            continue
+        lat, lon = float(obj["lat"]), float(obj["lon"])
+        clean_base.append(obj)
+        cell = (int(lat / cell_deg), int(lon / cell_deg))
+        base_grid.setdefault(cell, []).append((lat, lon))
+
+    alpr_grid = {}
+    clean_alpr = []
+    dropped_cross = 0
+    dropped_self = 0
+
+    for obj in alpr_objs:
+        if not is_valid_coord(obj):
+            continue
+        lat, lon = float(obj["lat"]), float(obj["lon"])
+        cx, cy = int(lat / cell_deg), int(lon / cell_deg)
+
+        near_base = False
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for blat, blon in base_grid.get((cx + dx, cy + dy), ()):
+                    if approx_meters(lat, lon, blat, blon) <= cross_radius_m:
+                        near_base = True
+                        break
+                if near_base:
+                    break
+            if near_base:
+                break
+
+        if near_base:
+            dropped_cross += 1
+            continue
+
+        dirs = obj.get("dir")
+        dup_alpr = False
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for alat, alon, adirs in alpr_grid.get((cx + dx, cy + dy), ()):
+                    if approx_meters(lat, lon, alat, alon) <= self_radius_m and directions_overlap(dirs, adirs):
+                        dup_alpr = True
+                        break
+                if dup_alpr:
+                    break
+            if dup_alpr:
+                break
+
+        if dup_alpr:
+            dropped_self += 1
+            continue
+
+        clean_alpr.append(obj)
+        alpr_grid.setdefault((cx, cy), []).append((lat, lon, dirs))
+
+    print(
+        f"Deduplication complete: removed {dropped_cross} ALPRs overlapping speed/red-light cameras "
+        f"and {dropped_self} same-direction ALPR duplicates."
+    )
+    return clean_base + clean_alpr
 
 
 def compute_camera_hash(camera_lines):
@@ -185,23 +281,25 @@ def get_next_revision():
 
 
 def main():
-    alpr_entries = fetch_alpr_fast()
-    print(f"Loaded {len(alpr_entries)} US ALPR cameras.")
+    alpr_objs = fetch_alpr_fast()
+    print(f"Loaded {len(alpr_objs)} raw US ALPR cameras.")
 
-    base_entries = []
+    base_objs = []
     local_file = next((f for f in LOCAL_BASE_CANDIDATES if os.path.exists(f)), None)
     if local_file:
         print(f"Loading local base file ({local_file})...")
-        base_entries = read_excam_from_file(local_file)
+        base_objs = read_excam_from_file(local_file)
 
-    print(f"Loaded {len(base_entries)} Speed/Red Light cameras.")
+    print(f"Loaded {len(base_objs)} raw Speed/Red Light cameras.")
 
-    camera_lines = base_entries + alpr_entries
+    merged_objs = deduplicate_cameras(base_objs, alpr_objs)
+    camera_lines = [json.dumps(obj, separators=(",", ":")) for obj in merged_objs]
     new_hash = compute_camera_hash(camera_lines)
 
     if os.path.exists(OUTPUT_EXCAM) and os.path.exists(POINTER_FILE):
         try:
-            existing_lines = read_excam_from_file(OUTPUT_EXCAM)
+            existing_objs = read_excam_from_file(OUTPUT_EXCAM)
+            existing_lines = [json.dumps(obj, separators=(",", ":")) for obj in existing_objs]
             if compute_camera_hash(existing_lines) == new_hash:
                 print("No camera changes detected; skipping rebuild and revision bump.")
                 return
@@ -225,7 +323,7 @@ def main():
     all_lines = [meta_line] + camera_lines
     payload = ("\n".join(all_lines) + "\n").encode("utf-8")
 
-    print(f"Compressing {len(camera_lines)} total cameras...")
+    print(f"Compressing {len(camera_lines)} deduplicated cameras...")
     with lzma.open(OUTPUT_EXCAM, "wb", preset=9) as f:
         f.write(payload)
 
